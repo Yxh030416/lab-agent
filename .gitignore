@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 环境变量（千万不要提交真实密钥）
+.env
+.env.local
+
+# 数据库与向量库数据
+*.db
+*.sqlite3
+data/chroma/
+data/cache/
+
+# 前端
+node_modules/
+dist/
+.vite/
+
+# 系统与编辑器
+.DS_Store
+.idea/
+*.log
