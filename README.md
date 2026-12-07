@@ -2,10 +2,47 @@
 
 > 把「翻页找空闲 → 查规则 → 填表预约」的老流程，改造成「一句话下达任务 → AI 检索/查询 → 推荐 → 用户确认 → 自动落单」的人机协同流程。
 
+![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)
+![Vue](https://img.shields.io/badge/Vue-3-4FC08D?logo=vuedotjs&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-Agent-1C3C3C)
+![RAG](https://img.shields.io/badge/RAG-ChromaDB-orange)
+![License](https://img.shields.io/badge/License-Portfolio-lightgrey)
+
 这是一个**校内部署级的真实业务系统**（实验室/设备预约），在业务系统之上接入了大模型能力：RAG 知识库问答、Tool Calling 实时数据查询、LangGraph 状态编排、SSE 流式可见。
 
 > 我叫于昕卉，人工智能专业 2028 届。这个项目是我从需求梳理、流程设计、Agent 链路到实现验收独立完成的。
 > 简历里写的每一条能力（任务规划 / 工具调用 / 多轮对话 / 知识管理 / Bad Case 归因），都能在这里找到对应代码。
+
+---
+
+## 📸 界面截图
+
+### 登录
+
+<img src="screenshots/1-登录页.png" width="720" alt="登录页">
+
+### 实验室列表与预约
+
+<img src="screenshots/2-实验室列表.png" width="720" alt="实验室列表与预约弹窗">
+
+### AI 对话：工具调用过程可见
+
+<img src="screenshots/3-AI对话.png" width="720" alt="AI 对话与工具调用过程">
+
+### 我的预约与审核
+
+<img src="screenshots/4-我的预约.png" width="720" alt="我的预约与审核">
+
+---
+
+## 🔑 核心设计（先看这三条）
+
+| 设计 | 为什么这么设计 | 代码 |
+|---|---|---|
+| **规则查知识库、状态查数据库** | 把实时数据塞进向量库会导致「明天下午还有空位吗」回答离谱 | [rag.py](backend/app/ai/rag.py) |
+| **写操作必须用户确认 + 循环上限 + 可回滚** | 模型会在信息不全时自己补参数直接写库 | [tools.py](backend/app/ai/tools.py) · [graph.py](backend/app/ai/graph.py) |
+| **执行过程对用户可见** | 长链路任务中「不知道 AI 卡在哪」是用户放弃主因 | [sse.py](backend/app/ai/sse.py) |
 
 ---
 
