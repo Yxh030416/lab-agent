@@ -1,182 +1,171 @@
 """
-LangGraph 编排
-==============
-把「理解需求 → 查实验室 → 查空闲 → 推荐 → 用户确认 → 创建预约」做成有状态工作流。
+Agent 编排（原生工具调用循环）
+=============================
 
-为什么用状态机而不是让模型自由发挥：
-1. 每一步都有明确的入参和出参，出问题能定位到具体节点
-2. 写操作节点可以强制要求 confirmed=True 才能通过
-3. recursion_limit 兜底，防止模型反复调用工具
+流程：
+    用户输入
+      → 检索知识库，拼进 system prompt
+      → 模型判断：直接回答 or 调用工具
+      → 执行工具（写操作需 confirmed=True）
+      → 结果回填给模型
+      → 循环直到给出最终回答（最多 MAX_ROUNDS 轮）
+
+设计要点：
+1. MAX_ROUNDS 兜底，防模型反复调用工具
+2. 写操作守卫在 execute 层做最后一道拦截
+3. 每次工具调用都产出事件，供 SSE 推给前端
 """
 from __future__ import annotations
 
+import json
 import os
-from typing import Annotated, Any, Dict, List, Optional, TypedDict
+from datetime import date, datetime
+from typing import Any, Dict, Generator, List
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.tools import tool
-from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode
+from openai import OpenAI
+from sqlalchemy.orm import Session
 
-from app.ai import rag, tools as tool_impl
+from app.ai import rag, tools
 
-
-MAX_TOOL_ROUNDS = int(os.getenv("LLM_MAX_TOOL_ROUNDS", "3"))
+MAX_ROUNDS = int(os.getenv("LLM_MAX_TOOL_ROUNDS", "4"))
 
 SYSTEM_PROMPT = """你是高校实验室预约助手。目标：用最少的轮次帮用户把预约办成。
 
+【今天是】{today}（周{weekday}）
+
 【必须遵守】
-1. 规则类问题（开放时间 / 预约规则 / 设备要求 / 审核流程）以【知识库片段】为准；知识库没有就说“我不确定，建议联系管理员”，不要编。
-2. 实时类问题（某天还有没有空位、某个实验室是否被占）必须调用工具查询，不要靠知识库回答。
-3. 信息不全时先追问（日期、时段、人数、用途），不要猜。一次最多追问两个关键信息。
-4. 创建预约属于写操作：必须先复述「实验室 + 日期 + 时段 + 用途」并得到用户明确同意，才能调用 create_booking。
-5. 回答要短。结论放在最前面，理由和细节放后面。"""
+1. 规则类问题（开放时间/预约规则/设备要求/审核流程）以【知识库片段】为准；知识库里没有就直说“我不确定，建议联系管理员”，不要编。
+2. 实时类问题（某天有没有空位、某时段是否被占）必须调用工具查询，不能靠知识库回答。
+3. 信息不全时先追问（日期、时段、人数、用途），一次最多问两个关键信息，不要猜。
+4. create_booking 是写操作：必须先复述「实验室+日期+时段+用途」并得到用户明确同意，才能调用。
+5. 回答要短：结论放最前面，理由和细节放后面。不要用大段客套话。
+6. 如果工具返回 ok=false，如实告诉用户原因，不要假装成功。"""
 
 
-class AgentState(TypedDict):
-    messages: Annotated[List[BaseMessage], add_messages]
-    user_id: int
-    confirmed: bool          # 用户是否已确认写操作
-    tool_rounds: int         # 已执行工具轮次（防死循环）
+def _client() -> OpenAI:
+    return OpenAI(
+        api_key=os.getenv("OPENAI_API_KEY", ""),
+        base_url=os.getenv("OPENAI_BASE_URL") or None,
+    )
 
 
-# ---------------------------------------------------------------- LangChain 工具封装
-@tool
-def list_labs(keyword: Optional[str] = None) -> Dict[str, Any]:
-    """列出实验室及其能力。"""
-    return {"_delegate": "list_labs", "args": {"keyword": keyword}}
+def _model() -> str:
+    return os.getenv("LLM_MODEL", "gpt-4o-mini")
 
 
-@tool
-def query_available_slots(
-    day: str,
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
-    lab_id: Optional[int] = None,
-    capacity: Optional[int] = None,
-) -> Dict[str, Any]:
-    """查询某天可预约的空闲时段（实时数据）。"""
-    return {"_delegate": "query_available_slots", "args": locals() | {}}
+def _system_message(user_message: str) -> str:
+    today = date.today()
+    weekday = "一二三四五六日"[today.weekday()]
+    ctx = rag.build_rule_context(user_message)
+    return SYSTEM_PROMPT.format(today=today.isoformat(), weekday=weekday) + f"\n\n【知识库片段】\n{ctx}"
 
 
-@tool
-def check_conflict(lab_id: int, day: str, start_time: str, end_time: str) -> Dict[str, Any]:
-    """校验某个具体时段是否可约。"""
-    return {"_delegate": "check_conflict", "args": {
-        "lab_id": lab_id, "day": day, "start_time": start_time, "end_time": end_time,
-    }}
+def _has_llm() -> bool:
+    key = os.getenv("OPENAI_API_KEY", "")
+    return bool(key) and not key.startswith("sk-your-key") and len(key) > 20
 
 
-@tool
-def create_booking(
-    lab_id: int, day: str, start_time: str, end_time: str, purpose: str
-) -> Dict[str, Any]:
-    """创建预约（写操作，必须用户确认后调用）。"""
-    return {"_delegate": "create_booking", "args": {
-        "lab_id": lab_id, "day": day, "start_time": start_time,
-        "end_time": end_time, "purpose": purpose,
-    }}
+def run_agent(
+    db: Session, user_id: int, message: str, history: List[Dict[str, str]], confirmed: bool
+) -> Generator[Dict[str, Any], None, None]:
+    """统一入口：有 LLM key 走大模型版，没有则降级到本地规则版。
+
+    两条链路使用同一套 RAG、工具与业务服务，产出的事件流格式完全一致，
+    所以前端不需要区分。
+    """
+    if _has_llm():
+        yield from run_stream(db, user_id, message, history, confirmed)
+    else:
+        from app.ai import local_agent
+        yield from local_agent.run_stream(db, user_id, message, history, confirmed)
 
 
-LC_TOOLS = [list_labs, query_available_slots, check_conflict, create_booking]
+def run_stream(
+    db: Session, user_id: int, message: str, history: List[Dict[str, str]], confirmed: bool
+) -> Generator[Dict[str, Any], None, None]:
+    """流式执行 Agent（大模型版），逐条 yield 事件字典。"""
+    client = _client()
+    model = _model()
 
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": _system_message(message)},
+    ]
+    for h in history[-6:]:
+        if h.get("role") in ("user", "assistant") and h.get("content"):
+            messages.append({"role": h["role"], "content": h["content"]})
+    messages.append({"role": "user", "content": message})
 
-def build_graph(db, user_id: int):
-    """构建 Agent 图。db 会话通过闭包传入，避免把 ORM 对象塞进状态。"""
-    from langchain_openai import ChatOpenAI
+    yield {"event": "status", "data": {"text": "正在检索知识库与业务数据…"}}
 
-    llm = ChatOpenAI(
-        model=os.getenv("LLM_MODEL", "deepseek-chat"),
-        api_key=os.getenv("OPENAI_API_KEY"),
-        base_url=os.getenv("OPENAI_BASE_URL"),
-        temperature=float(os.getenv("LLM_TEMPERATURE", "0.2")),
-        streaming=True,
-    ).bind_tools(LC_TOOLS)
+    for round_no in range(MAX_ROUNDS):
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=tools.TOOLS_SCHEMA,
+                temperature=0.2,
+            )
+        except Exception as e:  # noqa: BLE001
+            # 大模型不可用时自动降级到本地引擎，保证演示不中断
+            yield {"event": "status", "data": {"text": "大模型不可用，已切换到本地规则引擎…"}}
+            from app.ai import local_agent
+            yield from local_agent.run_stream(db, user_id, message, history, confirmed)
+            return
 
-    def prepare(state: AgentState) -> Dict[str, Any]:
-        """在模型回答前，先做一次知识库检索，把规则片段注入上下文。"""
-        last_user = ""
-        for m in reversed(state["messages"]):
-            if isinstance(m, HumanMessage):
-                last_user = str(m.content)
-                break
-        rule_ctx = rag.build_rule_context(last_user) if last_user else ""
-        system = SystemMessage(content=f"{SYSTEM_PROMPT}\n\n【知识库片段】\n{rule_ctx}")
-        msgs = [system] + state["messages"]
-        return {"messages": msgs[-1:] if len(state["messages"]) == 1 else None} if False else {"messages": []}
+        msg = resp.choices[0].message
+        tool_calls = getattr(msg, "tool_calls", None)
 
-    def agent(state: AgentState) -> Dict[str, Any]:
-        last_user = ""
-        for m in reversed(state["messages"]):
-            if isinstance(m, HumanMessage):
-                last_user = str(m.content)
-                break
-        rule_ctx = rag.build_rule_context(last_user) if last_user else ""
-        system = SystemMessage(content=f"{SYSTEM_PROMPT}\n\n【知识库片段】\n{rule_ctx}")
+        # ---- 没有工具调用 = 最终回答
+        if not tool_calls:
+            content = msg.content or ""
+            yield {"event": "token", "data": {"text": content}}
+            yield {"event": "done", "data": {"ok": True, "rounds": round_no}}
+            return
 
-        resp = llm.invoke([system] + state["messages"])
-        return {"messages": [resp]}
+        # ---- 有工具调用：全部执行后回填
+        messages.append({
+            "role": "assistant",
+            "content": msg.content or "",
+            "tool_calls": [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in tool_calls
+            ],
+        })
 
-    def run_tools(state: AgentState) -> Dict[str, Any]:
-        """执行工具调用；写操作在这里做最后一道守卫。"""
-        last = state["messages"][-1]
-        tool_msgs: List[ToolMessage] = []
+        # 模型可能先说话再调工具
+        if msg.content:
+            yield {"event": "token", "data": {"text": msg.content + "\n"}}
 
-        for call in getattr(last, "tool_calls", []) or []:
-            name = call["name"]
-            args = call.get("args", {}) or {}
+        for tc in tool_calls:
+            name = tc.function.name
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
 
-            # 守卫：写操作必须已确认
-            if name in tool_impl.WRITE_TOOLS and not state.get("confirmed"):
+            yield {"event": "tool_start", "data": {"name": name, "args": args}}
+
+            # 写操作守卫
+            if name in tools.WRITE_TOOLS and not confirmed:
                 result = {
                     "ok": False,
-                    "error": "用户尚未确认此操作，请先复述预约信息并等待确认，不要直接创建。",
+                    "need_confirm": True,
+                    "error": "用户尚未确认。请先复述预约信息并等待用户同意，不要直接创建。",
                 }
             else:
-                # LangChain 工具层的参数里可能带 None，这里清理
-                clean_args = {k: v for k, v in args.items() if v is not None}
-                try:
-                    result = tool_impl.dispatch(name, clean_args, db=db, user_id=user_id)
-                except TypeError as e:
-                    result = {"ok": False, "error": f"参数不匹配：{e}"}
+                result = tools.dispatch(name, args, db=db, user_id=user_id)
 
-            tool_msgs.append(
-                ToolMessage(content=str(result), tool_call_id=call.get("id", ""), name=name)
-            )
+            yield {"event": "tool_end", "data": {"name": name, "result": result}}
 
-        return {
-            "messages": tool_msgs,
-            "tool_rounds": state.get("tool_rounds", 0) + 1,
-        }
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": json.dumps(result, ensure_ascii=False),
+            })
 
-    def should_continue(state: AgentState) -> str:
-        last = state["messages"][-1]
-        if getattr(last, "tool_calls", None):
-            if state.get("tool_rounds", 0) >= MAX_TOOL_ROUNDS:
-                return "stop"          # 达到上限，强制结束，避免死循环
-            return "tools"
-        return "stop"
-
-    graph = StateGraph(AgentState)
-    graph.add_node("agent", agent)
-    graph.add_node("tools", run_tools)
-
-    graph.add_edge(START, "agent")
-    graph.add_conditional_edges("agent", should_continue, {"tools": "tools", "stop": END})
-    graph.add_edge("tools", "agent")
-
-    return graph.compile(recursion_limit=MAX_TOOL_ROUNDS * 2 + 4)
-
-
-def ask(db, user_id: int, message: str, confirmed: bool = False) -> Dict[str, Any]:
-    """同步调用（非流式），用于调试与评估。"""
-    app = build_graph(db, user_id)
-    state = {
-        "messages": [HumanMessage(content=message)],
-        "user_id": user_id,
-        "confirmed": confirmed,
-        "tool_rounds": 0,
-    }
-    out = app.invoke(state)
-    return {"answer": out["messages"][-1].content, "rounds": out.get("tool_rounds", 0)}
+    yield {"event": "token", "data": {"text": "\n（已达到工具调用上限，请补充更明确的信息后重试。）"}}
+    yield {"event": "done", "data": {"ok": False, "reason": "max_rounds"}}

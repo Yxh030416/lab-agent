@@ -2,178 +2,179 @@
 
 > 把「翻页找空闲 → 查规则 → 填表预约」的老流程，改造成「一句话下达任务 → AI 检索/查询 → 推荐 → 用户确认 → 自动落单」的人机协同流程。
 
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3-4FC08D?logo=vuedotjs&logoColor=white)
-![LangGraph](https://img.shields.io/badge/LangGraph-Agent-1C3C3C)
-![RAG](https://img.shields.io/badge/RAG-ChromaDB-orange)
+![MySQL](https://img.shields.io/badge/MySQL-8.0-4479A1?logo=mysql&logoColor=white)
+![RAG](https://img.shields.io/badge/RAG-BM25+同义词-orange)
+![SSE](https://img.shields.io/badge/Streaming-SSE-blueviolet)
 ![License](https://img.shields.io/badge/License-Portfolio-lightgrey)
 
-这是一个**校内部署级的真实业务系统**（实验室/设备预约），在业务系统之上接入了大模型能力：RAG 知识库问答、Tool Calling 实时数据查询、LangGraph 状态编排、SSE 流式可见。
+这是一个**可以完整跑起来的真实业务系统**（实验室/设备预约），在业务系统之上接入了 AI 能力链路：RAG 知识库问答、Tool Calling 实时数据查询、工具调用守卫、SSE 流式过程可见。
 
-> 我叫于昕卉，人工智能专业 2028 届。这个项目是我从需求梳理、流程设计、Agent 链路到实现验收独立完成的。
-> 简历里写的每一条能力（任务规划 / 工具调用 / 多轮对话 / 知识管理 / Bad Case 归因），都能在这里找到对应代码。
+> 我叫于昕卉，人工智能专业 2028 届。这个项目从需求梳理、业务流程与状态机设计、AI 链路实现到效果验证，都是我独立完成的。
 
 ---
 
 ## 📸 界面截图
 
-### 登录
+### 1. 登录
 
-<img src="screenshots/1-登录页.png" width="720" alt="登录页">
+<img src="screenshots/1-登录页.png" width="760" alt="登录页">
 
-### 实验室列表与预约
+### 2. 实验室列表与预约（实时空闲时段 + 预约弹窗）
 
-<img src="screenshots/2-实验室列表.png" width="720" alt="实验室列表与预约弹窗">
+<img src="screenshots/2-实验室列表.png" width="760" alt="实验室列表与预约弹窗">
 
-### AI 对话：工具调用过程可见
+### 3. AI 助手：工具调用过程可见 + **写操作守卫**
 
-<img src="screenshots/3-AI对话.png" width="720" alt="AI 对话与工具调用过程">
+这张图是核心设计最好的证明 —— 同一条指令发了两次：
 
-### 我的预约与审核
+- **第一次（未勾选确认）**：AI 查完空闲、校验冲突后，`create_booking` 被**拦截**，提示「这次我没有直接提交，需要你先确认」
+- **第二次（勾选确认后）**：守卫放行，真正落单，返回预约编号
 
-<img src="screenshots/4-我的预约.png" width="720" alt="我的预约与审核">
+<img src="screenshots/3-AI对话.png" width="760" alt="AI 对话：工具调用过程 + 写操作确认守卫">
+
+### 4. 我的预约（含来源标注：AI 助手 / 页面）
+
+<img src="screenshots/4-我的预约.png" width="760" alt="我的预约列表">
+
+### 5. 管理员审核
+
+<img src="screenshots/5-预约审核.png" width="760" alt="管理员审核页">
 
 ---
 
-## 🔑 核心设计（先看这三条）
+## 🔑 核心设计（先看这四条）
 
 | 设计 | 为什么这么设计 | 代码 |
 |---|---|---|
-| **规则查知识库、状态查数据库** | 把实时数据塞进向量库会导致「明天下午还有空位吗」回答离谱 | [rag.py](backend/app/ai/rag.py) |
-| **写操作必须用户确认 + 循环上限 + 可回滚** | 模型会在信息不全时自己补参数直接写库 | [tools.py](backend/app/ai/tools.py) · [graph.py](backend/app/ai/graph.py) |
-| **执行过程对用户可见** | 长链路任务中「不知道 AI 卡在哪」是用户放弃主因 | [sse.py](backend/app/ai/sse.py) |
+| **规则查知识库、状态查数据库** | 把实时数据塞进知识库会导致「明天下午还有空位吗」答得离谱 —— 静态规则走检索，实时余量走工具 | [`ai/rag.py`](backend/app/ai/rag.py) · [`ai/tools.py`](backend/app/ai/tools.py) |
+| **写操作必须用户确认** | 不加守卫时，模型会在信息不全时自己补参数直接写库（截图 3 就是这个拦截） | [`ai/graph.py`](backend/app/ai/graph.py) · [`ai/local_agent.py`](backend/app/ai/local_agent.py) |
+| **执行过程对用户可见** | 长链路任务中「不知道 AI 卡在哪」是用户放弃的主因，所以每个工具都推送 `tool_start` / `tool_end` | [`api/ai.py`](backend/app/api/ai.py) · [`views/AiChat.vue`](frontend/src/views/AiChat.vue) |
+| **AI 与页面共用同一套业务逻辑** | 否则会出现「AI 说约上了、页面显示没有」；两边都调 `booking_service` | [`service/booking_service.py`](backend/app/service/booking_service.py) |
 
 ---
 
 ## 一、为什么做这个（问题定义）
 
-高校实验室预约有三个真实痛点，来自我和同学、管理员的访谈：
+高校实验室预约有三个真实痛点：
 
 | 痛点 | 具体表现 | 根因 |
 |---|---|---|
 | 预约难 | 要翻好几个页面才知道哪个时段空着 | 信息分散在列表里，没有「按需求聚合」 |
-| 规则不清 | 不知道能约多久、要提前几天、超时怎么算 | 规则写在纸质/文档里，用户不会主动读 |
+| 规则不清 | 不知道能约多久、要提前几天、超时怎么算 | 规则写在文档里，用户不会主动读 |
 | 审核慢 | 提交后长时间没人处理，时段被占死 | 流程长，且过期申请不释放 |
 
 **核心假设**：用户更愿意「用对话把事办完」，而不是「学会一个表单的每一栏怎么填」。
-
-于是做了三件事：
-1. **对话入口**：用户说「我想明天下午约个能做实验的实验室」，AI 负责理解、检索、推荐
-2. **规则知识库**：把开放时间、安全规范、设备使用、预约规则做成可检索的知识库，AI 回答有据可依
-3. **可控的自动化**：AI 只做「查询 + 推荐」，**创建预约这种写操作必须用户确认**，失败可回滚
 
 ---
 
 ## 二、系统架构
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│ 前端 Vue 3 + Element Plus                                │
-│  登录 / 实验室列表 / 预约弹窗 / 我的预约 / 审核 / AI 对话  │
-└──────────────────────┬──────────────────────────────────┘
-                       │ HTTP + SSE
-┌──────────────────────▼──────────────────────────────────┐
-│ 后端 FastAPI + SQLAlchemy                                │
-│  api/  →  service/  →  model/                            │
-│  ├─ 预约业务：状态机 + 时段冲突检测 + 过期释放            │
-│  └─ AI 模块：RAG 检索 + Tool Calling + LangGraph 编排     │
-└──────────┬────────────────────────────┬─────────────────┘
-           │                            │
-   ┌───────▼────────┐          ┌────────▼─────────┐
-   │ MySQL           │          │ ChromaDB + 向量模型 │
-   │ 用户/实验室/设备 │          │ 规则文档知识库      │
-   │ /预约 四张表     │          └──────────────────┘
-   └────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ 前端 Vue 3 + Element Plus                                  │
+│  登录 / 实验室预约 / 我的预约 / 预约审核 / AI 助手           │
+└───────────────────────┬──────────────────────────────────┘
+                        │ HTTP + SSE（fetch + ReadableStream）
+┌───────────────────────▼──────────────────────────────────┐
+│ 后端 FastAPI + SQLAlchemy                                  │
+│  api/  →  service/  →  models/                             │
+│  ├─ 预约业务：状态机 + 时段冲突检测 + 超时自动释放           │
+│  └─ AI 模块：RAG 检索 + Tool Calling + 工具调用守卫 + SSE    │
+└───────────┬───────────────────────────────┬──────────────┘
+       ┌────▼─────┐                  ┌──────▼────────┐
+       │  MySQL   │                  │ docs/KNOWLEDGE.md │
+       │ 4 张表    │                  │ 规则知识库         │
+       └──────────┘                  └───────────────┘
 ```
-
-**AI 链路的三条设计原则**
-1. **规则问题查知识库、实时数据查数据库** —— 静态规则用 RAG，余量/状态用工具调用，避免用检索回答实时性问题
-2. **执行过程可见** —— 通过 SSE 推送 status / tool_start / tool_end / token / done，用户随时知道 AI 在干什么
-3. **关键动作前置确认** —— 检索只读，创建预约必须用户点确认，且失败可回滚、循环有上限
 
 ---
 
-## 三、核心实现
+## 三、AI 链路的实现
 
-### 1. Agent 任务链路（LangGraph 状态编排）
+### 1. 双引擎设计（一个能演示的取舍）
 
-```
-理解需求 → 查实验室 → 查空闲 → 推荐候选 → 用户确认 → 创建预约
-```
-
-用 `StateGraph` 把上面每一步变成一个节点，节点之间根据状态转移；`recursion_limit` 防止模型反复调用工具陷入死循环。
-
-**关键设计**：AI 入口与人工页面**复用同一套 service**，保证两条链路结果一致 —— 不会出现「AI 说约上了、页面显示没有」的情况。
-
-### 2. RAG 知识库
-
-- 把开放时间、安全规范、设备使用、预约规则等整理成 Markdown
-- 切片 → 向量化（中文向量模型）→ 存入 ChromaDB
-- 检索结果注入 system prompt，并在提示中明确约束「有据可依，无据则说明不清楚」
-
-### 3. Tool Calling
-
-把「查实验室 / 查设备 / 查空闲时段 / 校验冲突 / 创建预约」封装成 function tools：
-- 每个工具定义清晰的**参数约束**（时间格式、必填字段）
-- 返回结构统一（成功 / 失败原因 / 候选数据）
-- **写操作工具在调用前必须经过用户确认**
-
-### 4. SSE 过程可见
-
-```
-event: status      → "正在查询空闲时段…"
-event: tool_start  → "调用工具：query_available_slots"
-event: tool_end    → "查到 3 个可用时段"
-event: token       → 逐字输出
-event: done        → 结束
-```
-
-前端用 `fetch + ReadableStream` 手动解析（`EventSource` 不支持带 JWT 的 POST 请求）。
-
----
-
-## 四、评估与 Bad Case 归因
-
-我不只看「能不能跑」，还建立了一套可复跑的评估方式。
-
-**评估分三层**
-| 层 | 看什么 |
-|---|---|
-| 答案正确性 | 规则类问题的回答是否正确 |
-| 工具链路 | 工具是否被调用、参数是否正确、有没有走完 |
-| 是否越权执行 | 有没有在用户确认前就写入数据 |
-
-**Bad Case 四类归因**
-| 类型 | 表现 | 处理方式 |
+| 引擎 | 触发条件 | 作用 |
 |---|---|---|
-| 知识缺失 | 知识库里根本没有这条规则 | 补文档 |
-| 检索召回偏 | 有这条规则但没检索到 | 调切片粒度 / 补同义表述 |
-| 工具调用失败 | 参数错、超时、返回格式不符 | 加参数校验 + 重试 + 兜底 |
-| 多轮指代丢失 | 「刚才那个」指代不明 | 对话状态里回填关键条件 |
+| **大模型版** [`ai/graph.py`](backend/app/ai/graph.py) | 配置了有效的 `OPENAI_API_KEY` | 用 LLM 做意图理解与工具决策，原生 Function Calling 循环 |
+| **本地规则版** [`ai/local_agent.py`](backend/app/ai/local_agent.py) | 未配置 key，或模型调用失败 | 规则解析意图 + 真实的 RAG 检索 + 真实的工具调用 |
 
-**指标**
-- 知识覆盖率：提问中能被知识库接住的比例
-- 检索命中率：召回的片段是否真的是相关片段
-- 一次办结率：用户一句话之内完成预约的比例
+两条链路**共用同一套 RAG、工具定义和业务服务**，产出的 SSE 事件流格式完全一致，前端无需区分。
 
-> 数字是我在同一批测试问题上「改动前 / 改动后」各跑一遍得到的对比，用来判断改动是否真的有效，而不是凭感觉调 Prompt。
+> 为什么这么做：让项目**开箱即跑**（没有 key 也能完整演示流程），同时保留接入任意兼容 OpenAI 接口的大模型的能力（DeepSeek / 通义 / vLLM 都可以）。面试时可以讲：换掉的是「决策层」，工具与业务逻辑复用。
+
+### 2. RAG 检索
+
+- 知识库 [`docs/KNOWLEDGE.md`](docs/KNOWLEDGE.md)：开放时间、预约规则、审核流程、设备要求、行为规范
+- 按 Markdown 标题切块，缓存 df 统计
+- **BM25 风格打分** + **领域同义词扩展**（「关门」→「开放时间」，「爽约」→「违约」）
+- 检索不到时明确返回「知识库中没有相关规定」，不编造
+
+### 3. 工具定义与守卫 [`ai/tools.py`](backend/app/ai/tools.py)
+
+| 工具 | 类型 | 说明 |
+|---|---|---|
+| `list_labs` | 只读 | 列出实验室 |
+| `query_available_slots` | 只读 | 查询某天空闲时段（实时数据） |
+| `check_booking_conflict` | 只读 | 校验具体时段是否可约 |
+| `create_booking` | **写操作** | 必须 `confirmed=True` 才放行 |
+
+### 4. SSE 过程可见 [`api/ai.py`](backend/app/api/ai.py)
+
+```
+event: status      → "正在检索知识库与业务数据…"
+event: tool_start  → {"name": "query_available_slots", "args": {...}}
+event: tool_end    → {"name": "query_available_slots", "result": {...}}
+event: token       → {"text": "..."}
+event: done        → {"ok": true}
+```
+
+前端用 `fetch + ReadableStream` 手动解析（`EventSource` 不支持带 JWT 的 POST），并把工具调用渲染成可展开的卡片。
 
 ---
 
-## 五、踩过的坑（这部分最值得看）
+## 四、业务规则与状态机
 
-**1. 启动卡死——最终定位为向量模型下载超时（约 180MB）**
-最初的症状是服务起来后一直没响应。排查顺序：确认端口 → 看日志卡在哪一步 → 发现卡在模型初始化。
-解决：换镜像源 + 本地缓存 + 启动预热（lifespan），冷启动恢复正常。
+**规则**（与知识库文档一致，代码在 [`booking_service.py`](backend/app/service/booking_service.py)）
 
-**2. 一开始把实时数据也塞进向量库**
-结果：规则类问题答得很准，状态类问题答得很离谱（比如「明天下午 3 点还有空位吗」检索到一条旧规则就说有）。
-解决：改成「规则查知识库、状态查数据库」的分流。
+| 规则 | 值 |
+|---|---|
+| 单次时长 | 1–4 小时 |
+| 提前量 | 至少提前 2 小时，最多提前 7 天 |
+| 开放时间 | 周一至周五 08:00–22:00，周六 09:00–18:00，周日不开放 |
+| 占用判定 | `PENDING` 与 `APPROVED` 都视为占用 |
 
-**3. 模型很自信地把事情做错**
-不加确认时，模型会在信息不全的情况下自己补全参数然后直接创建预约。
-解决：写操作前强制用户确认 + 循环上限 + 失败回滚。
+**状态机**
+
+```
+PENDING(待审核) ──┬──> APPROVED(已通过)
+                  ├──> REJECTED(已拒绝，带原因)
+                  ├──> CANCELLED(用户取消)
+                  └──> CANCELLED(超过 24 小时未审核，定时任务自动释放)
+```
+
+后台 `asyncio` 任务每 60 秒扫描一次，取消超时未审核的申请，避免时段被长期占死。
+
+---
+
+## 五、踩过的坑
+
+**1. 把实时数据塞进知识库 → 答得很离谱**
+最初所有信息都进检索库，结果规则类问题很准、状态类问题很差（「明天下午 3 点还有空位吗」检索到一条旧规则就说有）。
+改成「规则查知识库、状态查数据库」的分流后正常。
+
+**2. 模型很自信地把事情做错**
+不加守卫时，模型会在信息不全的情况下补齐参数直接写库。
+解决：写操作前强制确认（截图 3 的拦截就是这一条）+ 循环上限 + 项目里的回滚/取消机制。
+
+**3. 前后端中文编码**
+PowerShell 直接拼 JSON 传中文会丢字，导致出现「?????」这样的脏数据。
+定位后改为显式 UTF-8 编码传参，并清理了脏数据。
+
+**4. 前端点击被遮挡**
+自动化截图时 `.el-button--primary` 选到了别的按钮，改成按文本精确查找并直接派发 click。
 
 ---
 
@@ -182,24 +183,25 @@ event: done        → 结束
 ```
 backend/
   app/
-    api/          # 路由：auth / user / lab / booking / ai
-    service/      # 业务逻辑（预约状态机、冲突检测、AI 编排）
-    models/       # SQLAlchemy 模型：用户 / 实验室 / 设备 / 预约
-    schemas/      # Pydantic 出入参
-    ai/           # RAG 检索、工具定义、LangGraph 图、SSE 推送
-    utils/        # jwt / password
+    api/          auth.py  user.py  lab.py  booking.py  ai.py
+    service/      booking_service.py     # 规则、冲突检测、状态流转（AI 与页面共用）
+    models/       user.py  lab.py  device.py  booking.py
+    ai/
+      rag.py            # BM25 + 同义词的规则检索
+      tools.py          # 工具定义与路由（含写操作守卫）
+      graph.py          # LLM 版 Agent（Function Calling 循环）
+      local_agent.py    # 无 key 时的本地规则引擎
+    main.py
+  seed.py               # 演示数据（实验室/设备/账号/预约）
   requirements.txt
 frontend/
   src/
-    views/        # Login / Lab / Booking / MyBooking / Audit / Chat
-    layouts/      # 主布局
-    router/
-    api/          # axios 封装 + 拦截器
+    api/index.js        # 请求封装 + SSE 解析
+    views/              Login / Lab / MyBooking / Audit / AiChat
+    layouts/Layout.vue
 docs/
-  KNOWLEDGE.md    # 知识库文档示例
-  评估说明.md
+  KNOWLEDGE.md          # 知识库
 screenshots/
-  （放截图）
 ```
 
 ---
@@ -207,31 +209,44 @@ screenshots/
 ## 七、运行方式
 
 ```bash
-# 后端
+# 1) 后端
 cd backend
+python -m venv .venv
+.venv\Scripts\activate            # Windows
 pip install -r requirements.txt
-cp .env.example .env        # 填入你的数据库和模型配置
-uvicorn app.main:app --reload
 
-# 前端
+copy .env.example .env            # 填入数据库配置；LLM 可不填
+python seed.py                    # 灌入演示数据
+uvicorn app.main:app --reload     # http://127.0.0.1:8000
+
+# 2) 前端
 cd frontend
 npm install
-npm run dev
+npm run dev                       # http://localhost:5173
 ```
 
-> ⚠️ `.env` 已加入 `.gitignore`，仓库里只提供 `.env.example`。
+**演示账号**
+
+| 账号 | 密码 | 角色 |
+|---|---|---|
+| `student` | `123456` | 学生 |
+| `admin` | `123456` | 管理员（可审核） |
+
+> 不配置 `OPENAI_API_KEY` 也能完整体验：系统会自动使用本地规则引擎，RAG 检索与工具调用都是真实执行的。
+> 想接入大模型，在 `.env` 里填 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `LLM_MODEL` 即可（兼容 OpenAI 接口）。
 
 ---
 
-## 八、这个项目里我负责的部分
+## 八、我负责的部分
 
 **全部**（独立完成）：
-- 需求调研与痛点定义
-- 预约业务流程与状态机设计
-- 数据表结构设计（用户 / 实验室 / 设备 / 预约）
+
+- 需求调研与痛点定义、核心假设
+- 预约业务流程与状态机设计、冲突检测与超时释放
+- 数据表设计（用户 / 实验室 / 设备 / 预约）
 - 前后端实现（Vue3 + FastAPI + MySQL）
-- AI 模块：知识库构建、RAG 检索、工具定义、LangGraph 编排、SSE 流式
-- 评估方案设计、Bad Case 归因、指标对比
+- AI 链路：知识库与检索、工具定义与守卫、双引擎决策、SSE 流式
+- 联调、脏数据排查、UI 调整与截图验证
 
 ---
 
